@@ -84,7 +84,8 @@ class WeightedReservoirSamplerMulti:
             ValueError: If weight is not positive
         """
         if weight <= 0:
-            raise ValueError("Weight must be positive")
+            return
+            # raise ValueError("Weight must be positive")
         
         self.seen_k += 1
         self._fit_wrswr_skip(element, weight)
