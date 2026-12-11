@@ -10,6 +10,7 @@ from ._api import (
     AlgRSWRSKIP,
     AlgWRSWRSKIP,
     ReservoirSampler,
+    StreamSampler,
     itsample,
 )
 
@@ -23,6 +24,7 @@ __all__ = [
     "AlgRSWRSKIP",
     "AlgWRSWRSKIP",
     "ReservoirSampler",
+    "StreamSampler",
     "itsample",
 ]
 

@@ -10,6 +10,7 @@
 #define NO_IMPORT_ARRAY /* ss_store.h must not redefine import */
 #include "ss_sampler.h"
 #include "ss_util.h"
+#include "ss_seq.h"
 
 /* Release the GIL for raw-store batches at least this long. */
 #define SS_NOGIL_MIN 2048
@@ -418,6 +419,128 @@ static PyTypeObject SamplerType = {
 };
 
 /* ------------------------------------------------------------------ */
+/* SeqIndices: AlgD / AlgORDSWR index generator                        */
+
+typedef struct {
+    PyObject_HEAD
+    ss_seq q;
+    ss_rng rng;
+    int busy;
+} SeqObject;
+
+static int Seq_traverse(SeqObject *self, visitproc visit, void *arg)
+{
+    return ss_rng_traverse(&self->rng, visit, arg);
+}
+
+static int Seq_clear(SeqObject *self)
+{
+    ss_rng_clear(&self->rng);
+    return 0;
+}
+
+static void Seq_dealloc(SeqObject *self)
+{
+    PyTypeObject *tp = Py_TYPE(self);
+    PyObject_GC_UnTrack(self);
+    ss_rng_clear(&self->rng);
+    tp->tp_free((PyObject *)self);
+}
+
+static int Seq_init(SeqObject *self, PyObject *args, PyObject *kwds)
+{
+    static char *kwlist[] = {"N", "n", "replace", "rng", NULL};
+    long long N, n;
+    int replace;
+    PyObject *rng;
+    if (self->rng.gen != NULL) {
+        PyErr_SetString(PyExc_RuntimeError, "SeqIndices is already initialised");
+        return -1;
+    }
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "LLpO", kwlist, &N, &n, &replace, &rng))
+        return -1;
+    if (N < 0 || n < 0) {
+        PyErr_SetString(PyExc_ValueError, "N and n must be non-negative");
+        return -1;
+    }
+    if (replace && N == 0 && n > 0) {
+        PyErr_SetString(PyExc_ValueError, "cannot sample with replacement from an empty stream");
+        return -1;
+    }
+    ss_seq_init(&self->q, replace, (int64_t)N, (int64_t)n);
+    return ss_rng_init(&self->rng, rng);
+}
+
+static PyObject *Seq_take(SeqObject *self, PyObject *arg)
+{
+    Py_ssize_t k = PyLong_AsSsize_t(arg);
+    if (k == -1 && PyErr_Occurred()) return NULL;
+    if (k < 0) {
+        PyErr_SetString(PyExc_ValueError, "k must be non-negative");
+        return NULL;
+    }
+    if (self->rng.gen == NULL || self->busy) {
+        PyErr_SetString(PyExc_RuntimeError, "SeqIndices is not initialised or already in use");
+        return NULL;
+    }
+    int64_t left = self->q.n - self->q.emitted;
+    npy_intp m = (npy_intp)(k < left ? k : left);
+    PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(1, &m, NPY_INT64);
+    if (out == NULL) return NULL;
+    self->busy = 1;
+    if (ss_rng_acquire(&self->rng) < 0) {
+        self->busy = 0;
+        Py_DECREF(out);
+        return NULL;
+    }
+    npy_intp got;
+    int64_t *dst = (int64_t *)PyArray_DATA(out);
+    Py_BEGIN_ALLOW_THREADS
+    got = ss_seq_take(&self->q, self->rng.bg, dst, m);
+    Py_END_ALLOW_THREADS
+    ss_rng_release(&self->rng);
+    self->busy = 0;
+    (void)got;
+    return (PyObject *)out;
+}
+
+static PyObject *Seq_get_remaining(SeqObject *self, void *c)
+{
+    return PyLong_FromLongLong(self->q.n - self->q.emitted);
+}
+static PyObject *Seq_get_n(SeqObject *self, void *c) { return PyLong_FromLongLong(self->q.n); }
+static PyObject *Seq_get_N(SeqObject *self, void *c) { return PyLong_FromLongLong(self->q.N); }
+
+static PyGetSetDef Seq_getset[] = {
+    {"remaining", (getter)Seq_get_remaining, NULL, "Indices not yet produced.", NULL},
+    {"n", (getter)Seq_get_n, NULL, "Total number of indices (AlgD: min(n, N)).", NULL},
+    {"N", (getter)Seq_get_N, NULL, "Stream length.", NULL},
+    {NULL},
+};
+
+static PyMethodDef Seq_methods[] = {
+    {"take", (PyCFunction)Seq_take, METH_O,
+     "take(k)\n--\n\nNext (up to) k sampled indices: 0-based int64, non-decreasing."},
+    {NULL},
+};
+
+static PyTypeObject SeqType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "streamsampling._core.SeqIndices",
+    .tp_basicsize = sizeof(SeqObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
+    .tp_doc = "SeqIndices(N, n, replace, rng): sorted sample indices of a stream of length N "
+              "(AlgD without replacement, AlgORDSWR with).",
+    .tp_new = PyType_GenericNew,
+    .tp_init = (initproc)Seq_init,
+    .tp_dealloc = (destructor)Seq_dealloc,
+    .tp_traverse = (traverseproc)Seq_traverse,
+    .tp_clear = (inquiry)Seq_clear,
+    .tp_methods = Seq_methods,
+    .tp_getset = Seq_getset,
+};
+
+/* ------------------------------------------------------------------ */
 /* module                                                              */
 
 static struct PyModuleDef coremodule = {
@@ -427,10 +550,11 @@ static struct PyModuleDef coremodule = {
 PyMODINIT_FUNC PyInit__core(void)
 {
     import_array();
-    if (PyType_Ready(&SamplerType) < 0) return NULL;
+    if (PyType_Ready(&SamplerType) < 0 || PyType_Ready(&SeqType) < 0) return NULL;
     PyObject *m = PyModule_Create(&coremodule);
     if (m == NULL) return NULL;
     if (PyModule_AddObjectRef(m, "Sampler", (PyObject *)&SamplerType) < 0 ||
+        PyModule_AddObjectRef(m, "SeqIndices", (PyObject *)&SeqType) < 0 ||
         PyModule_AddIntConstant(m, "ALG_R", SS_ALG_R) < 0 ||
         PyModule_AddIntConstant(m, "ALG_L", SS_ALG_L) < 0 ||
         PyModule_AddIntConstant(m, "ALG_RSWRSKIP", SS_ALG_RSWRSKIP) < 0 ||

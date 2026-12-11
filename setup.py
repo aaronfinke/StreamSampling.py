@@ -25,6 +25,7 @@ ext = Extension(
         "src/streamsampling/ss_unweighted.c",
         "src/streamsampling/ss_weighted.c",
         "src/streamsampling/ss_util.c",
+        "src/streamsampling/ss_seq.c",
     ],
     include_dirs=[np_inc, "src/streamsampling"],
     library_dirs=[npyrandom_lib],

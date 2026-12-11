@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 import operator
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Sequence, Sized
 from typing import Any
 
 import numpy as np
@@ -21,6 +21,7 @@ __all__ = [
     "AlgD",
     "AlgORDSWR",
     "ReservoirSampler",
+    "StreamSampler",
     "itsample",
 ]
 
@@ -181,8 +182,120 @@ class ReservoirSampler(_core.Sampler):
 # itsample
 
 
-def _has_len(it: Any) -> bool:
-    return isinstance(it, np.ndarray) or (hasattr(it, "__len__") and hasattr(it, "__getitem__"))
+# --------------------------------------------------------------------------
+# StreamSampler (AlgD / AlgORDSWR over a stream of known length)
+
+
+def _indexable(it: Any) -> bool:
+    """Positional access: ndarrays and Sequences (list, tuple, range, ...); not dicts/sets."""
+    return isinstance(it, (np.ndarray, Sequence)) and not isinstance(it, (str, bytes))
+
+
+def _known_length(it: Any) -> bool:
+    """Julia's IteratorSize != SizeUnknown: anything with a length that is not a
+    one-shot iterator."""
+    return isinstance(it, (np.ndarray, Sized)) and not isinstance(it, Iterator)
+
+
+def _object_array(items: list) -> np.ndarray:
+    """1-D object array of the items themselves (tuples are not split into rows)."""
+    return np.fromiter(items, dtype=object, count=len(items))
+
+
+class StreamSampler:
+    """Sequential sample of `n` elements from a stream of known length `N`.
+
+    StreamSampler(iterable, n, N=None, method=AlgD, *, rng=None)
+
+    Iterating yields the sampled elements in stream order, in one pass and
+    O(1) memory. AlgD samples without replacement (min(n, N) elements),
+    AlgORDSWR with replacement (n elements). `N` defaults to len(iterable).
+    ndarrays and Sequences are indexed directly; other iterables are walked.
+    """
+
+    CHUNK = 1 << 16
+
+    def __init__(self, iterable: Iterable[Any], n: int, N: int | None = None, method: Any = AlgD,
+                 *, rng: Any = None) -> None:
+        alg = _resolve(method)
+        if alg not in (AlgD, AlgORDSWR):
+            raise ValueError(f"StreamSampler supports AlgD and AlgORDSWR, got {alg.__name__}")
+        if N is None:
+            try:
+                N = len(iterable)  # type: ignore[arg-type]
+            except TypeError:
+                raise TypeError("N is required when the iterable has no len()") from None
+        self.iterable = iterable
+        self.method = alg
+        self.N = operator.index(N)
+        n = operator.index(n)
+        if n < 0 or self.N < 0:
+            raise ValueError("n and N must be non-negative")
+        self.rng = _as_rng(rng)
+        self._indices = _core.SeqIndices(self.N, n, alg is AlgORDSWR, self.rng)
+        self._used = False
+
+    def __len__(self) -> int:
+        return self._indices.n
+
+    def _start(self) -> None:
+        if self._used:
+            raise RuntimeError("a StreamSampler can be iterated only once")
+        self._used = True
+
+    def _index_chunks(self) -> Iterator[np.ndarray]:
+        while self._indices.remaining:
+            yield self._indices.take(self.CHUNK)
+
+    def _walk(self) -> Iterator[Any]:
+        """Generic iterables: skip ahead with islice, repeat on duplicate indices."""
+        it = iter(self.iterable)
+        pos, el = -1, None
+        for chunk in self._index_chunks():
+            for idx in chunk.tolist():
+                if idx != pos:
+                    gap = idx - pos - 1
+                    if gap:
+                        next(itertools.islice(it, gap, gap), None)
+                    try:
+                        el = next(it)
+                    except StopIteration:
+                        raise ValueError(
+                            f"iterable has fewer than N={self.N} elements"
+                        ) from None
+                    pos = idx
+                yield el
+
+    def __iter__(self) -> Iterator[Any]:
+        self._start()
+        if _indexable(self.iterable):
+            seq = self.iterable
+            for chunk in self._index_chunks():
+                if isinstance(seq, np.ndarray):
+                    yield from seq[chunk]
+                else:
+                    for idx in chunk.tolist():
+                        yield seq[idx]
+        else:
+            yield from self._walk()
+
+    def collect(self, dtype: Any = None) -> np.ndarray:
+        """All sampled elements as an array, in stream order (Julia's collect)."""
+        self._start()
+        it = self.iterable
+        if isinstance(it, np.ndarray):
+            idx = self._indices.take(self._indices.remaining)
+            out = it[idx]
+            return out if dtype is None else out.astype(dtype)
+        if _indexable(it):
+            items = [it[i] for i in self._indices.take(self._indices.remaining).tolist()]
+        else:
+            items = list(self._walk())
+        return _object_array(items) if dtype is None else np.asarray(items, dtype=dtype)
+
+
+# --------------------------------------------------------------------------
+# itsample
 
 
 def _feed(s: ReservoirSampler, it: Any, weights: Any) -> None:
@@ -231,20 +344,32 @@ def itsample(
     dtype: Any = None,
     rng: Any = None,
 ) -> Any:
-    """Sample from an iterable in one pass.
+    """Sample from an iterable in one pass (Julia's itsample).
 
     n=None returns one element (None if `it` is empty); otherwise an array of
     n elements (fewer for a short iterable without replacement). `weights` is
     a function of the element or an iterable of weights aligned with `it`.
     With ordered=True the sample keeps stream order; otherwise it is shuffled.
+
+    Dispatch follows StreamSampling.jl: without weights, an input of known
+    length (ndarray, list, range, ...) is sampled sequentially (AlgD, or
+    AlgORDSWR for with-replacement methods), an iterator of unknown length
+    with a reservoir (default AlgRSWRSKIP for one element, AlgL for n).
+    Weighted sampling always uses a reservoir (default AlgWRSWRSKIP for one
+    element, AlgAExpJ for n).
     """
     gen = _as_rng(rng)
     if n is None:
         if weights is None:
             alg = AlgRSWRSKIP if method is None else _resolve(method)
-            if _has_len(it):
-                size = len(it)
-                return None if size == 0 else it[int(gen.integers(size))]
+            if _known_length(it):
+                size = len(it)  # type: ignore[arg-type]
+                if size == 0:
+                    return None
+                k = int(gen.integers(size))
+                if _indexable(it):
+                    return it[k]  # type: ignore[index]
+                return next(itertools.islice(iter(it), k, None))
             if alg is not AlgRSWRSKIP:
                 raise ValueError("unweighted single-element sampling supports only AlgRSWRSKIP")
         else:
@@ -254,9 +379,11 @@ def itsample(
         s = _new_for(it, None, alg, dtype, False, gen)
         _feed(s, it, weights)
         return s.value()
+
     size = operator.index(n)
+    if size < 1:
+        raise ValueError("n must be a positive integer or None")
     if weights is not None:
-        # Julia always uses a reservoir for weighted sampling.
         alg = AlgAExpJ if method is None else _resolve(method)
         if not alg.weighted:
             raise ValueError(f"{alg.__name__} is unweighted but weights were given")
@@ -264,10 +391,15 @@ def itsample(
         alg = AlgL if method is None else _resolve(method)
         if alg.weighted:
             raise ValueError(f"{alg.__name__} is weighted: pass weights")
+        if _known_length(it):
+            seq = AlgD if alg in (AlgL, AlgR, AlgD) else AlgORDSWR
+            out = StreamSampler(it, size, method=seq, rng=gen).collect(dtype)
+            if not ordered:
+                gen.shuffle(out)
+            return out
         if not alg.reservoir:
-            # TODO(step 4): known-length sequential sampling (AlgD / AlgORDSWR).
-            raise NotImplementedError(f"{alg.__name__} is not implemented yet")
-        # TODO(step 4): inputs of known length go to AlgD / AlgORDSWR, as in Julia.
+            raise ValueError(f"{alg.__name__} needs the stream length: pass a sized iterable "
+                             "or use StreamSampler(it, n, N)")
     s = _new_for(it, size, alg, dtype, ordered, gen)
     _feed(s, it, weights)
     if ordered:
