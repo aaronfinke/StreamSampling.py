@@ -260,11 +260,18 @@ def itsample(
         alg = AlgAExpJ if method is None else _resolve(method)
         if not alg.weighted:
             raise ValueError(f"{alg.__name__} is unweighted but weights were given")
-        s = _new_for(it, size, alg, dtype, ordered, gen)
-        _feed(s, it, weights)
-        if ordered:
-            return s.ordvalue()
-        out = s.value()
-        gen.shuffle(out)
-        return out
-    raise NotImplementedError("unweighted multi-element itsample is not implemented yet")
+    else:
+        alg = AlgL if method is None else _resolve(method)
+        if alg.weighted:
+            raise ValueError(f"{alg.__name__} is weighted: pass weights")
+        if not alg.reservoir:
+            # TODO(step 4): known-length sequential sampling (AlgD / AlgORDSWR).
+            raise NotImplementedError(f"{alg.__name__} is not implemented yet")
+        # TODO(step 4): inputs of known length go to AlgD / AlgORDSWR, as in Julia.
+    s = _new_for(it, size, alg, dtype, ordered, gen)
+    _feed(s, it, weights)
+    if ordered:
+        return s.ordvalue()
+    out = s.value()
+    gen.shuffle(out)
+    return out

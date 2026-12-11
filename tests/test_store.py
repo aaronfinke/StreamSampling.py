@@ -184,3 +184,27 @@ def test_itsample_returns_python_objects_for_iterables():
     assert isinstance(v, np.integer)
     v = itsample(iter(range(5)), dtype=np.int32, rng=0)
     assert isinstance(v, np.int32)
+
+
+@pytest.mark.parametrize("method", ["R", "L", "RSWRSKIP", "WRSWRSKIP"])
+@pytest.mark.parametrize("ordered", [False, True])
+def test_object_refcounts_multi(method, ordered):
+    """Swap loops and fill resampling move object references between slots."""
+    xs = [object() for _ in range(5)]
+    batch = xs * 40
+    before = [sys.getrefcount(x) for x in xs]
+    rs = ReservoirSampler(50, method, ordered=ordered, dtype=object, rng=0)
+    w = method == "WRSWRSKIP"
+    for _ in range(200):
+        rs.fit(batch, np.ones(len(batch)) if w else None)
+        rs.fit_one(xs[0], 1.0 if w else None)
+    v = rs.ordvalue() if ordered else rs.value()
+    assert len(v) == 50
+    del v
+    rs.empty()
+    assert [sys.getrefcount(x) for x in xs] == before
+    rs.fit(batch[:10], np.ones(10) if w else None)  # nobs < n
+    rs.value()
+    del rs
+    gc.collect()
+    assert [sys.getrefcount(x) for x in xs] == before

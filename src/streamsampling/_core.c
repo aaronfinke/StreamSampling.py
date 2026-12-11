@@ -83,10 +83,9 @@ static int Sampler_init(ss_sampler *self, PyObject *args, PyObject *kwds)
         PyErr_SetString(PyExc_ValueError, "ordered=True requires a multi-element sampler (n given)");
         return -1;
     }
-    if (!self->single && (alg != SS_ALG_WRSWRSKIP || ordered)) {
-        PyErr_SetString(PyExc_NotImplementedError,
-                        "multi-element samplers other than unordered WRSWRSKIP are not "
-                        "implemented yet");
+    if (alg == SS_ALG_ARES || alg == SS_ALG_AEXPJ) {
+        PyErr_Format(PyExc_NotImplementedError, "method %s is not implemented yet",
+                     alg_names[alg]);
         return -1;
     }
     if (dtype_obj != Py_None && !PyArray_DescrConverter(dtype_obj, &descr)) return -1;
@@ -98,6 +97,14 @@ static int Sampler_init(ss_sampler *self, PyObject *args, PyObject *kwds)
     if (!self->single && alg == SS_ALG_WRSWRSKIP) {
         self->wbuf = PyMem_Calloc((size_t)self->n, sizeof(double));
         if (self->wbuf == NULL) {
+            Py_XDECREF(descr);
+            PyErr_NoMemory();
+            return -1;
+        }
+    }
+    if (ordered) {
+        self->ord = PyMem_Calloc((size_t)self->n, sizeof(int64_t));
+        if (self->ord == NULL) {
             Py_XDECREF(descr);
             PyErr_NoMemory();
             return -1;
@@ -134,8 +141,15 @@ static int enter(ss_sampler *self)
 static void dispatch(ss_sampler *self, const ss_batch *b)
 {
     switch (self->alg) {
+    case SS_ALG_R:
+        ss_multi_r_fit(self, b);
+        break;
+    case SS_ALG_L:
+        ss_multi_l_fit(self, b);
+        break;
     case SS_ALG_RSWRSKIP:
         if (self->single) ss_single_rswrskip_fit(self, b);
+        else ss_multi_rswrskip_fit(self, b);
         break;
     case SS_ALG_WRSWRSKIP:
         if (self->single) ss_single_wrswrskip_fit(self, b);
@@ -257,27 +271,44 @@ fail:
 /* ------------------------------------------------------------------ */
 /* results                                                             */
 
+/*
+ * value() / ordvalue() of a multi-element sampler (UnweightedSamplingMulti.jl,
+ * WeightedSamplingMulti.jl):
+ *  - fewer than n seen, without replacement: the elements seen, in order;
+ *  - fewer than n seen, with replacement: resample them to n (by weight for
+ *    WRSWRSKIP), in stream order for ordvalue;
+ *  - otherwise the reservoir, sorted by stream position for ordvalue.
+ */
+static PyObject *multi_result(ss_sampler *self, int ordered)
+{
+    const npy_intp n = (npy_intp)self->n, m = (npy_intp)self->seen_k;
+    const int replace = self->alg == SS_ALG_RSWRSKIP || self->alg == SS_ALG_WRSWRSKIP;
+    npy_intp *idx = NULL;
+
+    if (m == 0) return ss_store_take(&self->store, NULL, 0);
+    if (m < n) {
+        if (!replace) return ss_store_take(&self->store, NULL, m);
+        if (ss_rng_acquire(&self->rng) < 0) return NULL;
+        idx = ss_resample_indices(self->rng.bg, self->alg == SS_ALG_WRSWRSKIP ? self->wbuf : NULL,
+                                  m, n, ordered);
+        ss_rng_release(&self->rng);
+    } else {
+        if (!ordered) return ss_store_take(&self->store, NULL, n);
+        idx = ss_ord_perm(self->ord, n);
+    }
+    if (idx == NULL) return PyErr_NoMemory();
+    PyObject *res = ss_store_take(&self->store, idx, n);
+    free(idx);
+    return res;
+}
+
 static PyObject *Sampler_value(ss_sampler *self, PyObject *Py_UNUSED(ignored))
 {
     if (self->single) {
         if (self->seen_k == 0) Py_RETURN_NONE;
         return ss_store_get(&self->store, 0);
     }
-    if (self->seen_k >= self->n) return ss_store_take(&self->store, NULL, (npy_intp)self->n);
-    if (self->seen_k == 0) return ss_store_take(&self->store, NULL, 0);
-    /* fewer than n seen: with replacement, resample to length n (as Julia) */
-    npy_intp n = (npy_intp)self->n, m = (npy_intp)self->seen_k;
-    npy_intp *idx = PyMem_Malloc((size_t)n * sizeof(npy_intp));
-    if (idx == NULL) return PyErr_NoMemory();
-    if (ss_rng_acquire(&self->rng) < 0) {
-        PyMem_Free(idx);
-        return NULL;
-    }
-    int rc = ss_weighted_indices(self->rng.bg, self->wbuf, m, idx, n);
-    ss_rng_release(&self->rng);
-    PyObject *res = rc < 0 ? PyErr_NoMemory() : ss_store_take(&self->store, idx, n);
-    PyMem_Free(idx);
-    return res;
+    return multi_result(self, 0);
 }
 
 static PyObject *Sampler_ordvalue(ss_sampler *self, PyObject *Py_UNUSED(ignored))
@@ -286,8 +317,7 @@ static PyObject *Sampler_ordvalue(ss_sampler *self, PyObject *Py_UNUSED(ignored)
         PyErr_SetString(PyExc_ValueError, "not an ordered sampler: create it with ordered=True");
         return NULL;
     }
-    PyErr_SetString(PyExc_NotImplementedError, "multi-element samplers are not implemented yet");
-    return NULL;
+    return multi_result(self, 1);
 }
 
 static PyObject *Sampler_empty(ss_sampler *self, PyObject *Py_UNUSED(ignored))

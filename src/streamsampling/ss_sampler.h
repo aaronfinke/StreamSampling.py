@@ -56,5 +56,8 @@ typedef struct {
 void ss_single_rswrskip_fit(ss_sampler *s, const ss_batch *b);
 void ss_single_wrswrskip_fit(ss_sampler *s, const ss_batch *b);
 void ss_multi_wrswrskip_fit(ss_sampler *s, const ss_batch *b);
+void ss_multi_r_fit(ss_sampler *s, const ss_batch *b);
+void ss_multi_l_fit(ss_sampler *s, const ss_batch *b);
+void ss_multi_rswrskip_fit(ss_sampler *s, const ss_batch *b);
 
 #endif

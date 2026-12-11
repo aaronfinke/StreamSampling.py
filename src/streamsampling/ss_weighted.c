@@ -28,23 +28,11 @@ void ss_single_wrswrskip_fit(ss_sampler *s, const ss_batch *b)
     s->seen_k += (int64_t)count;
 }
 
-/* Fill phase complete: resample the n stored elements with replacement,
- * proportionally to their weights (Julia: sample(rng, value, Weights, n)). */
-static void wrswr_resample_fill(ss_sampler *s)
-{
-    npy_intp n = (npy_intp)s->n;
-    npy_intp *idx = malloc((size_t)n * sizeof(npy_intp));
-    if (idx == NULL || ss_weighted_indices(s->rng.bg, s->wbuf, n, idx, n) < 0 ||
-        ss_store_gather(&s->store, idx, n) < 0)
-        s->oom = 1;
-    free(idx);
-}
-
 /*
- * SampleMultiAlgWRSWRSKIP (WeightedSamplingMulti.jl), unordered.
+ * SampleMultiAlgWRSWRSKIP (WeightedSamplingMulti.jl).
  *   fill:   value[seen_k] = el, weights[seen_k] = w; at seen_k == n resample
  *           all n by weight and draw the first skip.
- *   steady: state += w; if skip_w <= state, the element replaces k ~ choose()
+ *   steady: state += w; if skip_w <= state, the element takes k ~ choose()
  *           slots (swap loop), then skip_w = state / exp(-Exp/n).
  * The steady loop is a tight running-sum scan; skipped elements are never read.
  */
@@ -60,30 +48,22 @@ void ss_multi_wrswrskip_fit(ss_sampler *s, const ss_batch *b)
         s->state += wi;
         s->wbuf[s->seen_k] = wi;
         ss_store_put(&s->store, (npy_intp)s->seen_k, SS_EL(b, i));
+        if (s->ord) s->ord[s->seen_k] = s->seen_k + 1;
         s->seen_k++;
         if (s->seen_k == n) {
-            wrswr_resample_fill(s);
+            if (ss_fill_resample(s, s->wbuf) < 0) s->oom = 1;
             s->skip_w = s->state / exp(-ss_randexp(bg) / (double)n);
         }
     }
 
     const npy_intp steady0 = i;
+    const int64_t base = s->seen_k;
     double state = s->state, skip_w = s->skip_w;
     for (; i < count; i++) {
         const double wi = SS_W(b, i);
         state += wi;
         if (skip_w <= state) {
-            const double p = wi / state;
-            const double z = exp((double)(n - 4) * log1p(-p));
-            const double q = 1.0 - p;
-            const double c = ss_uniform_ab(bg, z * q * q * q * q, 1.0);
-            const int64_t k = ss_choose(bg, n, p, c, z);
-            const char *el = SS_EL(b, i);
-            for (int64_t j = 0; j < k; j++) {
-                int64_t r = ss_rand_int(bg, j, n - 1);
-                ss_store_copy(&s->store, (npy_intp)r, (npy_intp)j); /* value[r] = value[j] */
-                ss_store_put(&s->store, (npy_intp)j, el);           /* value[j] = el */
-            }
+            ss_swap_in(s, SS_EL(b, i), base + (int64_t)(i - steady0) + 1, wi / state);
             skip_w = state / exp(-ss_randexp(bg) / (double)n);
         }
     }

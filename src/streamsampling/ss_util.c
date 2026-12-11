@@ -74,3 +74,76 @@ int ss_weighted_indices(bitgen_t *bg, const double *w, npy_intp m, npy_intp *idx
     free(cum);
     return 0;
 }
+
+npy_intp *ss_resample_indices(bitgen_t *bg, const double *w, npy_intp m, npy_intp k, int sorted)
+{
+    npy_intp *idx = malloc((size_t)(k > 0 ? k : 1) * sizeof(npy_intp));
+    if (idx == NULL) return NULL;
+    if (w != NULL) {
+        if (ss_weighted_indices(bg, w, m, idx, k) < 0) {
+            free(idx);
+            return NULL;
+        }
+    } else {
+        for (npy_intp i = 0; i < k; i++) idx[i] = (npy_intp)ss_rand_int(bg, 0, (int64_t)m - 1);
+    }
+    if (sorted && k > 1) {
+        /* counting sort: indices are < m */
+        npy_intp *cnt = calloc((size_t)(m > 0 ? m : 1), sizeof(npy_intp));
+        if (cnt == NULL) {
+            free(idx);
+            return NULL;
+        }
+        for (npy_intp i = 0; i < k; i++) cnt[idx[i]]++;
+        npy_intp o = 0;
+        for (npy_intp v = 0; v < m; v++)
+            for (npy_intp c = cnt[v]; c > 0; c--) idx[o++] = v;
+        free(cnt);
+    }
+    return idx;
+}
+
+int ss_fill_resample(ss_sampler *s, const double *w)
+{
+    npy_intp n = (npy_intp)s->n;
+    npy_intp *idx = ss_resample_indices(s->rng.bg, w, n, n, s->ordered);
+    if (idx == NULL) return -1;
+    if (s->ordered) {
+        /* during fill ord[i] == i + 1; gathered slots keep their stream position */
+        for (npy_intp i = 0; i < n; i++) s->ord[i] = (int64_t)idx[i] + 1;
+    }
+    int rc = ss_store_gather(&s->store, idx, n);
+    free(idx);
+    return rc;
+}
+
+typedef struct {
+    int64_t ord;
+    npy_intp slot;
+} ord_pair;
+
+static int cmp_ord_pair(const void *a, const void *b)
+{
+    const ord_pair *x = a, *y = b;
+    if (x->ord != y->ord) return x->ord < y->ord ? -1 : 1;
+    return (x->slot > y->slot) - (x->slot < y->slot);
+}
+
+npy_intp *ss_ord_perm(const int64_t *ord, npy_intp n)
+{
+    ord_pair *pairs = malloc((size_t)(n > 0 ? n : 1) * sizeof(ord_pair));
+    npy_intp *perm = malloc((size_t)(n > 0 ? n : 1) * sizeof(npy_intp));
+    if (pairs == NULL || perm == NULL) {
+        free(pairs);
+        free(perm);
+        return NULL;
+    }
+    for (npy_intp i = 0; i < n; i++) {
+        pairs[i].ord = ord[i];
+        pairs[i].slot = i;
+    }
+    qsort(pairs, (size_t)n, sizeof(ord_pair), cmp_ord_pair);
+    for (npy_intp i = 0; i < n; i++) perm[i] = pairs[i].slot;
+    free(pairs);
+    return perm;
+}
