@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77", "wheel", "numpy>=2.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "streamsampling"
+version = "0.1.0.dev0"
+description = "Single-pass stream and reservoir sampling (port of StreamSampling.jl), implemented in C"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["numpy>=2.0"]
+
+[project.optional-dependencies]
+test = ["pytest", "scipy"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
