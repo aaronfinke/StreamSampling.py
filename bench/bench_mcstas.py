@@ -209,6 +209,12 @@ def summarize(sample, total_weight):
 def run_worker(args):
     fn = {"python": worker_python, "julia": worker_julia, "mcstastox": worker_mcstastox}[args.impl]
     setup, runs, reads, (sample, w) = fn(args)
+    if args.save_dir:
+        import numpy as np
+
+        os.makedirs(args.save_dir, exist_ok=True)
+        path = os.path.join(args.save_dir, f"{args.impl}_n{args.n}_{os.getpid()}.npy")
+        np.save(path, np.ascontiguousarray(sample).view(np.float64).reshape(-1, 2))
     print(
         json.dumps(
             {
@@ -252,6 +258,8 @@ def run_driver(args):
                 continue
             cmd = [py, __file__, args.file, "--impl", impl, "--n", str(args.n),
                    "--repeat", str(repeat), "--julia-script", args.julia_script]
+            if args.save_dir:
+                cmd += ["--save-dir", args.save_dir]
             t = time.perf_counter()
             res = subprocess.run(cmd, env=env, capture_output=True, text=True)
             wall = time.perf_counter() - t
@@ -292,6 +300,8 @@ def main():
     p.add_argument("--julia-project")
     p.add_argument("--julia-exe")
     p.add_argument("--skip-julia", action="store_true")
+    p.add_argument("--save-dir", help="save each process's last sample as <impl>_n<n>_<pid>.npy "
+                   "(columns id, t) for bench/compare_mcstas_samples.py")
     p.add_argument("--mcstastox-src", help="path to a McStasToX checkout's src/ directory")
     p.add_argument("--mcstastox-procs", type=int, default=1)
     p.add_argument("--mcstastox-repeat", type=int, default=2)
