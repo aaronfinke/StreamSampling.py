@@ -46,6 +46,8 @@ static void Sampler_dealloc(ss_sampler *self)
     ss_rng_clear(&self->rng);
     PyMem_Free(self->ord);
     PyMem_Free(self->wbuf);
+    PyMem_Free(self->hkey);
+    PyMem_Free(self->hslot);
     tp->tp_free((PyObject *)self);
 }
 
@@ -83,11 +85,6 @@ static int Sampler_init(ss_sampler *self, PyObject *args, PyObject *kwds)
         PyErr_SetString(PyExc_ValueError, "ordered=True requires a multi-element sampler (n given)");
         return -1;
     }
-    if (alg == SS_ALG_ARES || alg == SS_ALG_AEXPJ) {
-        PyErr_Format(PyExc_NotImplementedError, "method %s is not implemented yet",
-                     alg_names[alg]);
-        return -1;
-    }
     if (dtype_obj != Py_None && !PyArray_DescrConverter(dtype_obj, &descr)) return -1;
 
     self->alg = alg;
@@ -97,6 +94,15 @@ static int Sampler_init(ss_sampler *self, PyObject *args, PyObject *kwds)
     if (!self->single && alg == SS_ALG_WRSWRSKIP) {
         self->wbuf = PyMem_Calloc((size_t)self->n, sizeof(double));
         if (self->wbuf == NULL) {
+            Py_XDECREF(descr);
+            PyErr_NoMemory();
+            return -1;
+        }
+    }
+    if (alg == SS_ALG_ARES || alg == SS_ALG_AEXPJ) {
+        self->hkey = PyMem_Calloc((size_t)self->n, sizeof(double));
+        self->hslot = PyMem_Calloc((size_t)self->n, sizeof(npy_intp));
+        if (self->hkey == NULL || self->hslot == NULL) {
             Py_XDECREF(descr);
             PyErr_NoMemory();
             return -1;
@@ -150,6 +156,12 @@ static void dispatch(ss_sampler *self, const ss_batch *b)
     case SS_ALG_RSWRSKIP:
         if (self->single) ss_single_rswrskip_fit(self, b);
         else ss_multi_rswrskip_fit(self, b);
+        break;
+    case SS_ALG_ARES:
+        ss_multi_ares_fit(self, b);
+        break;
+    case SS_ALG_AEXPJ:
+        ss_multi_aexpj_fit(self, b);
         break;
     case SS_ALG_WRSWRSKIP:
         if (self->single) ss_single_wrswrskip_fit(self, b);
@@ -328,6 +340,8 @@ static PyObject *Sampler_empty(ss_sampler *self, PyObject *Py_UNUSED(ignored))
     self->state = 0.0;
     self->total_w = 0.0;
     self->skip_w = 0.0;
+    self->hsize = 0;
+    self->min_priority = 0.0;
     ss_store_clear_values(&self->store);
     self->busy = 0;
     return Py_NewRef(self);
@@ -342,7 +356,8 @@ static PyObject *get_n(ss_sampler *self, void *c)
 static PyObject *get_total_weight(ss_sampler *self, void *c)
 {
     if (!self->weighted) Py_RETURN_NONE;
-    return PyFloat_FromDouble(self->single ? self->total_w : self->state);
+    if (!self->single && self->alg == SS_ALG_WRSWRSKIP) return PyFloat_FromDouble(self->state);
+    return PyFloat_FromDouble(self->total_w);
 }
 static PyObject *get_alg(ss_sampler *self, void *c) { return PyLong_FromLong(self->alg); }
 static PyObject *get_weighted(ss_sampler *self, void *c) { return PyBool_FromLong(self->weighted); }
@@ -374,7 +389,11 @@ static PyMethodDef Sampler_methods[] = {
      "fit(values, weights=None)\n--\n\nAdd a batch of elements (fast path). Returns self."},
     {"fit_one", (PyCFunction)(void (*)(void))Sampler_fit_one, METH_VARARGS | METH_KEYWORDS,
      "fit_one(x, w=None)\n--\n\nAdd one element. Returns self."},
-    {"value", (PyCFunction)Sampler_value, METH_NOARGS, "Current sample."},
+    {"value", (PyCFunction)Sampler_value, METH_NOARGS,
+     "value()\n--\n\nCurrent sample: one element (None if nothing was seen) or an array.\n\n"
+     "As in StreamSampling.jl, the sample has the right distribution as a whole but\n"
+     "its order is not uniformly random (e.g. the newest replacement sits in the\n"
+     "first slots): shuffle it if order matters. itsample() already does."},
     {"ordvalue", (PyCFunction)Sampler_ordvalue, METH_NOARGS,
      "Current sample in stream order (ordered samplers only)."},
     {"empty", (PyCFunction)Sampler_empty, METH_NOARGS,

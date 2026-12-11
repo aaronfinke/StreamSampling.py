@@ -75,15 +75,47 @@ int ss_weighted_indices(bitgen_t *bg, const double *w, npy_intp m, npy_intp *idx
     return 0;
 }
 
+/*
+ * k iid Categorical(w) draws, returned in ascending order, in O(m + k):
+ * sorted uniforms from exponential spacings (S_i / S_{k+1}), then one merge
+ * walk over the running weight sum.
+ */
+static int weighted_indices_sorted(bitgen_t *bg, const double *w, npy_intp m, npy_intp *idx,
+                                   npy_intp k)
+{
+    double *sp = malloc((size_t)(k > 0 ? k : 1) * sizeof(double));
+    if (sp == NULL) return -1;
+    double acc = 0.0, total = 0.0;
+    for (npy_intp i = 0; i < k; i++) {
+        acc += ss_randexp(bg);
+        sp[i] = acc;
+    }
+    acc += ss_randexp(bg);
+    for (npy_intp j = 0; j < m; j++) total += w[j];
+    const double scale = total / acc;
+    npy_intp j = 0;
+    double cum = w[0];
+    for (npy_intp i = 0; i < k; i++) {
+        const double t = sp[i] * scale;
+        while (cum <= t && j < m - 1) cum += w[++j];
+        idx[i] = j;
+    }
+    free(sp);
+    return 0;
+}
+
 npy_intp *ss_resample_indices(bitgen_t *bg, const double *w, npy_intp m, npy_intp k, int sorted)
 {
     npy_intp *idx = malloc((size_t)(k > 0 ? k : 1) * sizeof(npy_intp));
     if (idx == NULL) return NULL;
     if (w != NULL) {
-        if (ss_weighted_indices(bg, w, m, idx, k) < 0) {
+        /* sorted for free; also the fast path when order does not matter:
+         * the swap loop evicts a uniform k-subset whatever the slot order */
+        if (weighted_indices_sorted(bg, w, m, idx, k) < 0) {
             free(idx);
             return NULL;
         }
+        return idx;
     } else {
         for (npy_intp i = 0; i < k; i++) idx[i] = (npy_intp)ss_rand_int(bg, 0, (int64_t)m - 1);
     }

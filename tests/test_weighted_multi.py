@@ -1,5 +1,5 @@
-"""Port of the AlgWRSWRSKIP (unordered) part of test/weighted_sampling_multi_tests.jl,
-plus checks of the choose() tail and the resample paths."""
+"""Port of test/weighted_sampling_multi_tests.jl (AlgAExpJ, AlgARes, AlgWRSWRSKIP x ordered),
+plus checks of the choose() tail, heap replacement, zero weights and resample paths."""
 
 import itertools
 from collections import Counter
@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from scipy.stats import chisquare
 
-from streamsampling import AlgWRSWRSKIP, ReservoirSampler, itsample
+from streamsampling import AlgAExpJ, AlgARes, AlgWRSWRSKIP, ReservoirSampler, itsample
 
 A, B = 1, 10
 
@@ -26,6 +26,28 @@ def prob_replace(k):
     for x in k:
         num *= 1 if x <= 5 else 2
     return num / 15 ** len(k)
+
+
+def prob_no_replace_shuffled(k):
+    """Successive-sampling probability of tuple k, averaged over its orderings
+    (the test shuffles each sample). Julia's prob_no_replace hard-codes the
+    one size-2 case where the orderings differ (9/910)."""
+    total = 0.0
+    perms = list(itertools.permutations(k))
+    for perm in perms:
+        num, den, m = 1.0, 1.0, 0.0
+        for x in perm:
+            v = 1 if x <= 5 else 2
+            num *= v
+            den *= 15 - m
+            m += v
+        total += num / den
+    return total / len(perms)
+
+
+METHODS = [AlgAExpJ, AlgARes, AlgWRSWRSKIP]
+COMBS = [(m, o) for m in METHODS for o in (False, True)]
+IDS = [f"{m.__name__}-{'ord' if o else 'unord'}" for m, o in COMBS]
 
 
 def filtered():
@@ -48,38 +70,57 @@ def assert_chisq(run, probs, seeds=(41, 42, 43)):
     pytest.fail(f"chi-square rejected for every seed: p={ps}")
 
 
-def test_basic():
+@pytest.mark.parametrize("method,ordered", COMBS, ids=IDS)
+def test_basic(method, ordered):
+    rep = method is AlgWRSWRSKIP
     it = range(A, B + 1)
-    s = itsample(it, 2, weights=weight, method=AlgWRSWRSKIP)
+    s = itsample(it, 2, weights=weight, method=method, ordered=ordered)
     assert len(s) == 2 and all(A <= x <= B for x in s)
-    s = itsample(np.arange(A, B + 1), 10**6, weights=np.ones(10), method=AlgWRSWRSKIP)
-    assert len(s) == 10**6 and len(np.unique(s)) == 10 and s.dtype == np.int64
-    s = itsample(it, 100, weights=weight, method=AlgWRSWRSKIP)
-    assert len(s) == 100 and len(set(s)) == 10
+    s = itsample(np.arange(A, B + 1), 10**6, weights=np.ones(10), method=method, ordered=ordered)
+    assert len(s) == (10**6 if rep else 10)
+    assert len(np.unique(s)) == 10 and s.dtype == np.int64
+    s = itsample(it, 100, weights=weight, method=method, ordered=ordered)
+    assert len(s) == (100 if rep else 10) and len(set(s)) == 10
 
-    s = itsample((x for x in it if x < 5), 100, weights=weight, method=AlgWRSWRSKIP)
-    assert len(s) == 100 and len(set(s)) == 4
+    s = itsample((x for x in it if x < 5), 2, weights=weight, method=method, ordered=ordered)
+    assert len(s) == 2 and all(A <= x <= B for x in s)
+    s = itsample((x for x in it if x < 5), 100, weights=weight, method=method, ordered=ordered)
+    assert len(s) == (100 if rep else 4) and len(set(s)) == 4
+    if ordered:
+        assert list(s) == sorted(s)
 
-    rs = ReservoirSampler(5, AlgWRSWRSKIP)
+    rs = ReservoirSampler(5, method, ordered=ordered)
     for x in filtered():
         rs.fit_one(x, weight(x))
     assert len(rs.value()) == 5 and all(A <= x <= B for x in rs.value())
     assert rs.nobs == 10 and rs.total_weight == 10.0
 
 
+def test_default_weighted_method_is_aexpj():
+    s = itsample(range(10), 3, weights=weight)
+    assert len(s) == 3 and len(set(s)) == 3
+
+
 @pytest.mark.parametrize("size", [1, 2])
 @pytest.mark.parametrize("make", [lambda: range(A, B + 1), filtered], ids=["range", "filter"])
-def test_chisq(make, size):
+@pytest.mark.parametrize("method,ordered", COMBS, ids=IDS)
+def test_chisq(method, ordered, make, size):
     reps = 10 ** (size + 3)
 
     def run(rng):
-        return Counter(
-            tuple(int(v) for v in itsample(make(), size, weights=weight2, method=AlgWRSWRSKIP, rng=rng))
-            for _ in range(reps)
-        )
+        counts = Counter()
+        for _ in range(reps):
+            s = itsample(make(), size, weights=weight2, method=method, ordered=ordered, rng=rng)
+            rng.shuffle(s)
+            counts[tuple(int(v) for v in s)] += 1
+        return counts
 
-    outcomes = itertools.product(range(A, B + 1), repeat=size)
-    assert_chisq(run, {k: prob_replace(k) for k in outcomes})
+    if method is AlgWRSWRSKIP:
+        probs = {k: prob_replace(k) for k in itertools.product(range(A, B + 1), repeat=size)}
+    else:
+        probs = {k: prob_no_replace_shuffled(k) for k in itertools.permutations(range(A, B + 1), size)}
+    assert abs(sum(probs.values()) - 1) < 1e-12
+    assert_chisq(run, probs)
 
 
 def test_chisq_batch_chunks():
@@ -156,8 +197,10 @@ def test_rows_and_objects():
     assert v.dtype == object and all(isinstance(x, tuple) for x in v)
 
 
-def test_empty_multi():
-    rs = ReservoirSampler(1, AlgWRSWRSKIP)
+@pytest.mark.parametrize("method", METHODS)
+def test_empty_multi(method):
+    """empty_tests.jl, weighted multi-element part."""
+    rs = ReservoirSampler(1, method)
     rs.fit_one(1, 1.0)
     rs.empty()
     assert len(rs.value()) == 0 and rs.nobs == 0 and rs.total_weight == 0.0
@@ -181,3 +224,92 @@ def test_strided_views_read_in_place():
     rs.fit(block[::-1, 4:6], block[::-1, 0])
     v = rs.value()
     assert np.all(v[:, 1] == v[:, 0] * 10)
+
+
+@pytest.mark.parametrize("method,ordered", [(m, o) for m in (AlgAExpJ, AlgARes) for o in (False, True)])
+def test_heap_chisq_batch_chunks(method, ordered):
+    data = np.arange(A, B + 1)
+    w = np.where(data <= 5, 1.0, 2.0)
+
+    def run(rng):
+        counts = Counter()
+        for _ in range(10**5):
+            rs = ReservoirSampler(2, method, ordered=ordered, rng=rng)
+            cuts = np.sort(rng.choice(np.arange(1, 10), size=rng.integers(0, 4), replace=False))
+            for vc, wc in zip(np.split(data, cuts), np.split(w, cuts)):
+                rs.fit(vc, wc)
+            v = rs.ordvalue() if ordered else rs.value()
+            rng.shuffle(v)
+            counts[tuple(int(x) for x in v)] += 1
+        return counts
+
+    probs = {k: prob_no_replace_shuffled(k) for k in itertools.permutations(range(A, B + 1), 2)}
+    assert_chisq(run, probs)
+
+
+@pytest.mark.parametrize("method", [AlgAExpJ, AlgARes])
+def test_heap_inclusion_matches_successive_sampling(method):
+    """n=50 of N=2000 with 10 weight classes, against numpy's successive sampling
+    (rng.choice without replacement, p=w): a two-sample chi-square on class counts."""
+    from scipy.stats import chi2_contingency
+
+    N, n = 2000, 50
+    data = np.arange(N)
+    w = 1.0 + (data % 10)
+
+    def p_value(seed):
+        rng = np.random.default_rng(seed)
+        ours, ref = np.zeros(10), np.zeros(10)
+        for _ in range(400):
+            rs = ReservoirSampler(n, method, rng=rng)
+            for chunk, wc in zip(np.array_split(data, 7), np.array_split(w, 7)):
+                rs.fit(chunk, wc)
+            v = rs.value()
+            assert len(np.unique(v)) == n
+            np.add.at(ours, v % 10, 1)
+            np.add.at(ref, rng.choice(N, n, replace=False, p=w / w.sum()) % 10, 1)
+        return chi2_contingency(np.vstack([ours, ref])).pvalue
+
+    ps = []
+    for seed in (11, 12, 13):
+        p = p_value(seed)
+        if p > 0.05:
+            return
+        ps.append(p)
+    pytest.fail(f"rejected for every seed: p={ps}")
+
+
+@pytest.mark.parametrize("method", [AlgAExpJ, AlgARes, AlgWRSWRSKIP])
+def test_zero_weights_never_sampled_after_fill(method):
+    rng = np.random.default_rng(2)
+    for _ in range(200):
+        rs = ReservoirSampler(5, method, rng=rng)
+        rs.fit(np.arange(5), np.ones(5))                   # fill with positives
+        rs.fit(np.arange(100, 1100), np.zeros(1000))       # weight 0: never taken
+        rs.fit(np.arange(5, 50), np.ones(45))
+        assert np.all(rs.value() < 100)
+
+
+@pytest.mark.parametrize("method", [AlgAExpJ, AlgARes])
+def test_heap_ordvalue_stream_order(method):
+    rng = np.random.default_rng(3)
+    data = np.arange(20_000)
+    rs = ReservoirSampler(300, method, ordered=True, rng=rng)
+    for vc, wc in zip(np.array_split(data, 13), np.array_split(1.0 + data % 3, 13)):
+        rs.fit(vc, wc)
+    o = rs.ordvalue()
+    assert np.all(np.diff(o) > 0)
+    assert sorted(rs.value().tolist()) == o.tolist()
+    rs.empty()
+    rs.fit(np.arange(50, 0, -1), np.ones(50))
+    assert np.all(np.diff(rs.ordvalue()) < 0)
+
+
+@pytest.mark.parametrize("method", [AlgAExpJ, AlgARes])
+def test_heap_fewer_than_n_and_empty(method):
+    rs = ReservoirSampler(100, method, ordered=True, rng=4)
+    rs.fit([7, 8, 9], [1.0, 2.0, 3.0])
+    assert sorted(rs.value().tolist()) == [7, 8, 9] and rs.ordvalue().tolist() == [7, 8, 9]
+    assert rs.total_weight == 6.0
+    rs.empty()
+    assert len(rs.value()) == 0 and rs.nobs == 0 and rs.total_weight == 0.0

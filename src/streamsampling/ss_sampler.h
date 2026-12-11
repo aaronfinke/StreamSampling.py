@@ -33,6 +33,10 @@ typedef struct {
     double skip_w;
     int64_t *ord;      /* ordered samplers: insertion index per slot */
     double *wbuf;      /* WRSWRSKIP fill phase: weights of the first n elements */
+    double *hkey;      /* ARes/AExpJ: min-heap of priorities ... */
+    npy_intp *hslot;   /* ... and the store slot of each heap entry */
+    npy_intp hsize;
+    double min_priority; /* AExpJ: priority at the heap root */
     int oom;           /* set by a nogil fit that ran out of memory */
     ss_store store;
     ss_rng rng;
@@ -59,5 +63,7 @@ void ss_multi_wrswrskip_fit(ss_sampler *s, const ss_batch *b);
 void ss_multi_r_fit(ss_sampler *s, const ss_batch *b);
 void ss_multi_l_fit(ss_sampler *s, const ss_batch *b);
 void ss_multi_rswrskip_fit(ss_sampler *s, const ss_batch *b);
+void ss_multi_ares_fit(ss_sampler *s, const ss_batch *b);
+void ss_multi_aexpj_fit(ss_sampler *s, const ss_batch *b);
 
 #endif
