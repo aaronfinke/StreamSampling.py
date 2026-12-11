@@ -1,4 +1,5 @@
-"""Read + weighted-sample a McStas event file: streamsampling (C) vs StreamSampling.jl (juliacall).
+"""Read + weighted-sample a McStas event file: streamsampling (C) vs StreamSampling.jl (juliacall)
+vs McStasToX (pure-Python sampler, mcstastox.Sampling on GitHub main).
 
 Mirrors stream_sampling_mcstas: `multifile_sample_with_weight(files, datasets, n, AlgWRSWRSKIP())`
 from sampling_toNexus.jl. Each event-list row is (p, x, y, n, id, t); the sample is (id, t)
@@ -11,7 +12,11 @@ and prints a table.
         --julia-python /path/to/venv-with-juliacall/bin/python \
         --julia-script ~/stream_sampling_mcstas/sampling_toNexus.jl
 
-Worker: `--impl python|julia` runs one implementation and prints JSON.
+McStasToX runs its own export_scipp sampling path (Read -> _iter_event_chunks -> sample_event_chunks,
+100k-row chunks, zero weights dropped), without the scipp conversion that follows. Pass
+`--mcstastox-src <clone>/src` (it is put on PYTHONPATH; nothing is installed).
+
+Worker: `--impl python|julia|mcstastox` runs one implementation and prints JSON.
 """
 
 from __future__ import annotations
@@ -93,6 +98,50 @@ def worker_python(args):
     return t_import, runs, reads, out
 
 
+# ----------------------------------------------------------------------------- mcstastox
+
+
+def _mcstastox_chunks(loaded, chunk_size=None):
+    from mcstastox import LoadFile
+
+    size = chunk_size or LoadFile._DEFAULT_SAMPLING_CHUNK_SIZE
+    # exactly what LoadFile.export_scipp(..., sampling=...) feeds the sampler
+    return loaded._iter_event_chunks(["p", "id", "t"], None, size, True, "p")
+
+
+def mcstastox_sample(filename: str, n: int):
+    import numpy as np
+    import mcstastox
+
+    settings = mcstastox.SamplingSettings(n_samples=n)
+    with mcstastox.Read(os.path.dirname(filename), os.path.basename(filename)) as loaded:
+        sampled = mcstastox.sample_event_chunks(_mcstastox_chunks(loaded), settings)
+    out = np.empty(n, dtype=[("f0", "f8"), ("f1", "f8")])
+    out["f0"], out["f1"] = sampled["id"], sampled["t"]
+    return out, float(sampled.total_weight)
+
+
+def worker_mcstastox(args):
+    t0 = time.perf_counter()
+    import mcstastox
+
+    t_import = time.perf_counter() - t0
+    runs, out = [], None
+    for _ in range(args.repeat):
+        t = time.perf_counter()
+        out = mcstastox_sample(args.file, args.n)
+        runs.append(time.perf_counter() - t)
+        args.first_done = getattr(args, "first_done", None) or time.perf_counter() - T_PROC
+    reads = []
+    for _ in range(args.repeat):
+        t = time.perf_counter()
+        with mcstastox.Read(os.path.dirname(args.file), os.path.basename(args.file)) as loaded:
+            for chunk in _mcstastox_chunks(loaded):
+                pass
+        reads.append(time.perf_counter() - t)
+    return t_import, runs, reads, out
+
+
 # ----------------------------------------------------------------------------- julia
 
 
@@ -158,7 +207,7 @@ def summarize(sample, total_weight):
 
 
 def run_worker(args):
-    fn = worker_python if args.impl == "python" else worker_julia
+    fn = {"python": worker_python, "julia": worker_julia, "mcstastox": worker_mcstastox}[args.impl]
     setup, runs, reads, (sample, w) = fn(args)
     print(
         json.dumps(
@@ -189,14 +238,20 @@ def run_driver(args):
         )
     if args.julia_exe:
         env_jl["PYTHON_JULIAPKG_EXE"] = args.julia_exe
-    results = {"python": [], "julia": []}
-    for _ in range(args.procs):
-        for impl, py, env in (
-            ("python", sys.executable, os.environ),
-            ("julia", args.julia_python, env_jl),
-        ):
+    impls = [("python", sys.executable, os.environ, args.procs, args.repeat)]
+    if not args.skip_julia:
+        impls.append(("julia", args.julia_python, env_jl, args.procs, args.repeat))
+    if args.mcstastox_src:
+        env_mx = dict(os.environ, PYTHONPATH=os.path.abspath(args.mcstastox_src))
+        impls.append(("mcstastox", sys.executable, env_mx, args.mcstastox_procs,
+                      args.mcstastox_repeat))
+    results = {impl[0]: [] for impl in impls}
+    for i in range(args.procs):
+        for impl, py, env, procs, repeat in impls:
+            if i >= procs:
+                continue
             cmd = [py, __file__, args.file, "--impl", impl, "--n", str(args.n),
-                   "--repeat", str(args.repeat), "--julia-script", args.julia_script]
+                   "--repeat", str(repeat), "--julia-script", args.julia_script]
             t = time.perf_counter()
             res = subprocess.run(cmd, env=env, capture_output=True, text=True)
             wall = time.perf_counter() - t
@@ -211,13 +266,13 @@ def run_driver(args):
         return float(np.median(xs))
 
     rows = []
-    for impl in ("python", "julia"):
+    for impl in results:
         rs = results[impl]
         rows.append({
             "impl": impl,
             "setup": med([r["setup"] for r in rs]),
             "first": med([r["runs"][0] for r in rs]),
-            "warm": med([x for r in rs for x in r["runs"][1:]]),
+            "warm": med([x for r in rs for x in r["runs"][1:]]) if len(rs[0]["runs"]) > 1 else None,
             "read": med([x for r in rs for x in r["reads"]]),
             "to_first": med([r["proc_to_first_result"] for r in rs]),
             "summary": rs[-1]["summary"],
@@ -228,7 +283,7 @@ def run_driver(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("file")
-    p.add_argument("--impl", choices=["python", "julia"])
+    p.add_argument("--impl", choices=["python", "julia", "mcstastox"])
     p.add_argument("--n", type=int, default=100_000)
     p.add_argument("--repeat", type=int, default=4)
     p.add_argument("--procs", type=int, default=3)
@@ -236,6 +291,10 @@ def main():
     p.add_argument("--julia-script", default="~/stream_sampling_mcstas/sampling_toNexus.jl")
     p.add_argument("--julia-project")
     p.add_argument("--julia-exe")
+    p.add_argument("--skip-julia", action="store_true")
+    p.add_argument("--mcstastox-src", help="path to a McStasToX checkout's src/ directory")
+    p.add_argument("--mcstastox-procs", type=int, default=1)
+    p.add_argument("--mcstastox-repeat", type=int, default=2)
     args = p.parse_args()
     args.file = os.path.abspath(args.file)
     if args.impl:
