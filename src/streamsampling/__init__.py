@@ -12,6 +12,7 @@ from ._api import (
     ReservoirSampler,
     StreamSampler,
     itsample,
+    itsample_parallel,
 )
 
 __all__ = [
@@ -26,6 +27,7 @@ __all__ = [
     "ReservoirSampler",
     "StreamSampler",
     "itsample",
+    "itsample_parallel",
 ]
 
 __version__ = "0.1.0.dev0"

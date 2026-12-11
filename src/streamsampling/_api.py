@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import operator
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Iterable, Iterator, Sequence, Sized
 from typing import Any
 
@@ -23,6 +24,7 @@ __all__ = [
     "ReservoirSampler",
     "StreamSampler",
     "itsample",
+    "itsample_parallel",
 ]
 
 CHUNK = 1 << 16
@@ -171,6 +173,30 @@ class ReservoirSampler(_core.Sampler):
     def method(self) -> type[_Alg]:
         return _BY_CODE[self._alg]
 
+    def merge(self, *others: "ReservoirSampler") -> "ReservoirSampler":
+        """Merge other samplers into this one, in place (Julia's merge!). Returns self.
+
+        The result is a sample with replacement of the concatenated streams.
+        Only RSWRSKIP / WRSWRSKIP samplers with the same n can be merged, and
+        this sampler must not be ordered.
+        """
+        _merge_into(self, (self, *others))
+        return self
+
+    @classmethod
+    def merged(cls, *samplers: "ReservoirSampler", rng: Any = None) -> "ReservoirSampler":
+        """A new sampler holding the merge of `samplers` (Julia's merge).
+
+        rng defaults to the first sampler's generator.
+        """
+        if not samplers:
+            raise ValueError("merged() needs at least one sampler")
+        first = samplers[0]
+        dtype = next((s.dtype for s in samplers if s.dtype is not None), None)
+        out = cls(first.n, first.method, dtype=dtype, rng=first.rng if rng is None else rng)
+        _merge_into(out, samplers)
+        return out
+
     def __repr__(self) -> str:
         return (
             f"ReservoirSampler(n={self.n}, method={self.method.__name__}, "
@@ -180,6 +206,67 @@ class ReservoirSampler(_core.Sampler):
 
 # --------------------------------------------------------------------------
 # itsample
+
+
+# --------------------------------------------------------------------------
+# merging (SamplingReduction.jl)
+
+
+def _merge_into(target: ReservoirSampler, samplers) -> None:
+    for s in samplers:
+        if not isinstance(s, ReservoirSampler):
+            raise TypeError(f"can only merge ReservoirSampler objects, got {type(s).__name__}")
+    method, n = target.method, target.n
+    if not method.replace:
+        raise NotImplementedError(
+            f"merging {method.__name__} (sampling without replacement) is not supported"
+        )
+    for s in samplers:
+        if s.method is not method or s.n != n:
+            raise ValueError("merged samplers must share the method and n")
+    dtypes = {s.dtype for s in samplers if s.dtype is not None}
+    if len(dtypes) > 1:
+        raise ValueError(f"merged samplers have different dtypes: {sorted(map(str, dtypes))}")
+    gen = target.rng
+    weighted = method.weighted
+    seen = sum(s.nobs for s in samplers)
+    total_w = float(sum(s.total_weight for s in samplers)) if weighted else 0.0
+    dtype = target.dtype if target.dtype is not None else next(iter(dtypes), None)
+
+    def stack(vals):
+        if dtype is not None and dtype != np.dtype(object):
+            return np.asarray(vals, dtype=dtype)
+        return _object_array(list(vals))
+
+    if n is None:  # single element: pick one sampler's value
+        live = [s for s in samplers if s.nobs > 0]
+        if not live:
+            target.empty()
+            return
+        ps = np.array([s.total_weight if weighted else s.nobs for s in live], dtype=float)
+        ps = ps / ps.sum() if ps.sum() > 0 else np.full(len(live), 1 / len(live))
+        pick = live[int(gen.choice(len(live), p=ps))].value()
+        target._load(stack([pick]), seen, total_w)
+        return
+
+    if seen < n:
+        # every sampler is still filling: refit the raw elements (exact)
+        states = [s._fill_state() for s in samplers if s.nobs > 0]
+        target.empty()
+        for vals, w in states:
+            target.fit(vals, w)
+        return
+
+    ps = np.array([s.total_weight if weighted else s.nobs for s in samplers], dtype=float)
+    if ps.sum() <= 0:
+        ps = np.array([s.nobs for s in samplers], dtype=float)
+    ns = gen.multinomial(n, ps / ps.sum())
+    parts = []
+    for s, k in zip(samplers, ns):
+        if k:
+            v = s.value()  # n elements (resampled to n if s saw fewer)
+            parts.append(v[gen.choice(len(v), int(k), replace=False)])
+    target._load(np.concatenate(parts), seen, total_w)
 
 
 # --------------------------------------------------------------------------
@@ -406,4 +493,58 @@ def itsample(
         return s.ordvalue()
     out = s.value()
     gen.shuffle(out)
+    return out
+
+
+def itsample_parallel(
+    iters: Sequence[Iterable[Any]],
+    n: int,
+    *,
+    weights: Sequence[Callable[[Any], float] | Iterable[float]] | None = None,
+    rngs: Any = None,
+    max_workers: int | None = None,
+    dtype: Any = None,
+) -> np.ndarray:
+    """Sample n elements with replacement from several iterables at once.
+
+    Julia's itsample(rngs, iters, [wfuncs,] n): each iterable is sampled by
+    its own reservoir (AlgRSWRSKIP, or AlgWRSWRSKIP with `weights`, one
+    weight function or iterable per input) on a thread pool, then the
+    reservoirs are merged and the result shuffled. ndarray inputs run in
+    parallel (the C core releases the GIL).
+
+    rngs: one Generator per iterable, or a seed / Generator from which
+    independent generators are spawned.
+    """
+    iters = list(iters)
+    k = len(iters)
+    if k == 0:
+        raise ValueError("itsample_parallel needs at least one iterable")
+    size = operator.index(n)
+    if size < 1:
+        raise ValueError("n must be a positive integer")
+    if weights is not None:
+        weights = list(weights)
+        if len(weights) != k:
+            raise ValueError("weights must have one entry per iterable")
+    if isinstance(rngs, (list, tuple)):
+        if len(rngs) != k:
+            raise ValueError("rngs must have one generator per iterable")
+        gens = [_as_rng(g) for g in rngs]
+    else:
+        gens = _as_rng(rngs).spawn(k)
+    if dtype is None:
+        dtype = (np.result_type(*iters) if all(isinstance(it, np.ndarray) for it in iters)
+                 else object)
+    alg = AlgWRSWRSKIP if weights is not None else AlgRSWRSKIP
+
+    def work(i: int) -> ReservoirSampler:
+        s = ReservoirSampler(size, alg, dtype=dtype, rng=gens[i])
+        _feed(s, iters[i], None if weights is None else weights[i])
+        return s
+
+    with ThreadPoolExecutor(max_workers=max_workers or min(k, 32)) as ex:
+        samplers = list(ex.map(work, range(k)))
+    out = ReservoirSampler.merged(*samplers, rng=gens[0]).value()
+    gens[0].shuffle(out)
     return out

@@ -146,6 +146,23 @@ void ss_swap_in(ss_sampler *s, const char *el, int64_t t, double p)
  * SampleMultiAlgRSWRSKIP: fill n, resample them with replacement, then the
  * element at index t replaces when skip_k < t, with p = 1/t.
  */
+void ss_reset_skip(ss_sampler *s)
+{
+    bitgen_t *bg = s->rng.bg;
+    switch (s->alg) {
+    case SS_ALG_RSWRSKIP:
+        if (s->single) s->skip_k = ss_ceil_i64((double)s->seen_k / ss_rand_pos(bg));
+        else rswr_recompute_skip(s);
+        break;
+    case SS_ALG_WRSWRSKIP:
+        if (s->single) s->skip_w = s->total_w / ss_rand_pos(bg);
+        else s->skip_w = s->state / exp(-ss_randexp(bg) / (double)s->n);
+        break;
+    default:
+        break;
+    }
+}
+
 void ss_multi_rswrskip_fit(ss_sampler *s, const ss_batch *b)
 {
     const int64_t n = s->n;

@@ -66,4 +66,8 @@ void ss_multi_rswrskip_fit(ss_sampler *s, const ss_batch *b);
 void ss_multi_ares_fit(ss_sampler *s, const ss_batch *b);
 void ss_multi_aexpj_fit(ss_sampler *s, const ss_batch *b);
 
+/* After a merge: draw a fresh skip from the merged seen_k / weight (the skip
+ * law depends only on those and n). RNG lock held. */
+void ss_reset_skip(ss_sampler *s);
+
 #endif

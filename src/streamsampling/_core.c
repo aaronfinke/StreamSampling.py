@@ -385,6 +385,82 @@ static PyGetSetDef Sampler_getset[] = {
     {NULL},
 };
 
+/*
+ * _load(values, seen_k, total_weight): install a merged with-replacement
+ * sample. values: exactly n elements (1 for a single sampler) in the
+ * sampler's layout; the sampler must have seen at least n elements in total.
+ * A fresh skip is drawn from the merged state.
+ */
+static PyObject *Sampler_load(ss_sampler *self, PyObject *args)
+{
+    PyObject *values, *keeper = NULL;
+    long long seen;
+    double weight;
+    char *base;
+    npy_intp stride, count;
+    if (!PyArg_ParseTuple(args, "OLd", &values, &seen, &weight)) return NULL;
+    if (self->alg != SS_ALG_RSWRSKIP && self->alg != SS_ALG_WRSWRSKIP) {
+        PyErr_SetString(PyExc_NotImplementedError,
+                        "merging is only supported for samplers with replacement");
+        return NULL;
+    }
+    if (self->ordered) {
+        PyErr_SetString(PyExc_ValueError, "cannot merge into an ordered sampler");
+        return NULL;
+    }
+    if (seen < self->n) {
+        PyErr_SetString(PyExc_ValueError, "_load needs at least n observed elements");
+        return NULL;
+    }
+    if (enter(self) < 0) return NULL;
+    keeper = ss_store_batch(&self->store, values, &base, &stride, &count);
+    if (keeper == NULL) goto fail;
+    if (count != (npy_intp)self->n) {
+        PyErr_Format(PyExc_ValueError, "_load needs %lld values, got %zd", (long long)self->n,
+                     (Py_ssize_t)count);
+        goto fail;
+    }
+    for (npy_intp i = 0; i < count; i++) ss_store_put(&self->store, i, base + i * stride);
+    self->seen_k = (int64_t)seen;
+    if (self->single) self->total_w = weight;
+    else self->state = weight;
+    if (ss_rng_acquire(&self->rng) < 0) goto fail;
+    ss_reset_skip(self);
+    ss_rng_release(&self->rng);
+    Py_DECREF(keeper);
+    self->busy = 0;
+    Py_RETURN_NONE;
+fail:
+    Py_XDECREF(keeper);
+    self->busy = 0;
+    return NULL;
+}
+
+/* _fill_state(): (elements seen so far, their weights or None), only while
+ * fewer than n elements have been seen (the raw fill phase). */
+static PyObject *Sampler_fill_state(ss_sampler *self, PyObject *Py_UNUSED(ignored))
+{
+    if (self->single || self->seen_k >= self->n) {
+        PyErr_SetString(PyExc_ValueError, "_fill_state: sampler is past its fill phase");
+        return NULL;
+    }
+    npy_intp m = (npy_intp)self->seen_k;
+    PyObject *vals = ss_store_take(&self->store, NULL, m);
+    if (vals == NULL) return NULL;
+    PyObject *w;
+    if (self->wbuf) {
+        w = PyArray_SimpleNew(1, &m, NPY_DOUBLE);
+        if (w == NULL) {
+            Py_DECREF(vals);
+            return NULL;
+        }
+        if (m) memcpy(PyArray_DATA((PyArrayObject *)w), self->wbuf, (size_t)m * sizeof(double));
+    } else {
+        w = Py_NewRef(Py_None);
+    }
+    return Py_BuildValue("(NN)", vals, w);
+}
+
 static PyMethodDef Sampler_methods[] = {
     {"fit", (PyCFunction)(void (*)(void))Sampler_fit, METH_VARARGS | METH_KEYWORDS,
      "fit(values, weights=None)\n--\n\nAdd a batch of elements (fast path). Returns self."},
@@ -397,6 +473,8 @@ static PyMethodDef Sampler_methods[] = {
      "first slots): shuffle it if order matters. itsample() already does."},
     {"ordvalue", (PyCFunction)Sampler_ordvalue, METH_NOARGS,
      "Current sample in stream order (ordered samplers only)."},
+    {"_load", (PyCFunction)Sampler_load, METH_VARARGS, NULL},
+    {"_fill_state", (PyCFunction)Sampler_fill_state, METH_NOARGS, NULL},
     {"empty", (PyCFunction)Sampler_empty, METH_NOARGS,
      "Reset to the initial state (Julia's empty!). Returns self."},
     {NULL},
