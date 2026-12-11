@@ -1,0 +1,95 @@
+name: wheels
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: tests (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14, windows-latest]
+        python: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: python -m pip install ".[test]"
+      - name: Test
+        # run from outside the source tree so the installed package is imported
+        working-directory: ${{ runner.temp }}
+        run: python -X dev -m pytest "${{ github.workspace }}/tests" -q -p no:cacheprovider
+
+  asan:
+    name: AddressSanitizer (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build with ASan
+        env:
+          STREAMSAMPLING_ASAN: "1"
+          CC: gcc
+        run: |
+          python -m pip install numpy scipy pytest setuptools wheel
+          python setup.py build_ext --inplace
+      - name: Test under ASan
+        env:
+          PYTHONPATH: src
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
+          python -X dev -m pytest -q -p no:cacheprovider tests/test_store.py tests/test_merge.py tests/test_stream.py
+
+  build_wheels:
+    name: wheels (${{ matrix.os }})
+    needs: tests
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest           # manylinux + musllinux x86_64
+          - os: ubuntu-24.04-arm        # manylinux + musllinux aarch64
+          - os: macos-14                # arm64
+          - os: macos-15-intel          # x86_64
+          - os: windows-latest          # AMD64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pypa/cibuildwheel@v4.4.0
+        env:
+          CIBW_ARCHS_WINDOWS: AMD64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+
+  sdist:
+    name: sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pipx run build --sdist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz

@@ -18,5 +18,19 @@ test = ["pytest", "scipy"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.exclude-package-data]
+streamsampling = ["*.c", "*.h"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.cibuildwheel]
+build = "cp310-* cp311-* cp312-* cp313-* cp314-*"
+# no 32-bit numpy wheels for current Pythons; the C core relies on the GIL
+skip = "*-win32 *_i686 *t-*"
+test-requires = ["pytest", "scipy"]
+test-command = "pytest {project}/tests -q -p no:cacheprovider"
+
+[tool.cibuildwheel.macos]
+# numpy's arm64 libnpyrandom.a is built for macOS 14
+environment = { MACOSX_DEPLOYMENT_TARGET = "14.0" }
