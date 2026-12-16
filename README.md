@@ -139,7 +139,8 @@ The statistical tests port StreamSampling.jl's test suite. Each chi-square test
 is retried with three independent seeds and fails only if all three reject.
 
 ## References
-
+- P. S. Efraimidis and P. G. Spirakis, "Weighted random sampling with a reservoir,"
+  *Info. Proc. Lett.* **97**, 181-185 (2006).
 - A. Meligrana and A. Fazzone, "Weighted Reservoir Sampling with Replacement
   from Data Streams", in *Proceedings of the ACM Web Conference 2026* (WWW '26),
   pp. 8789–8792, ACM, 2026.
@@ -153,6 +154,21 @@ is retried with three independent seeds and fails only if all three reject.
   This paper applies weighted reservoir sampling to McStas event data.
 
 ```bibtex
+
+@article{efraimidis_weighted_2006,
+	title = {Weighted random sampling with a reservoir},
+	volume = {97},
+	issn = {00200190},
+	doi = {10.1016/j.ipl.2005.11.003},
+	language = {en},
+	number = {5},
+	journal = {Information Processing Letters},
+	author = {Efraimidis, Pavlos S. and Spirakis, Paul G.},
+	month = mar,
+	year = {2006},
+	pages = {181--185},
+}
+
 @inproceedings{meligrana_weighted_2026,
     address = {New York, NY, USA},
     series = {{WWW} '26},
