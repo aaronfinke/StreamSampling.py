@@ -1,191 +1,143 @@
-# Weighted Reservoir Sampling with Replacement (Python/NumPy Implementation)
+# streamsampling
 
-This repository contains a Python/NumPy implementation of the **Weighted Reservoir Sampling with Replacement SKIP** algorithm, converted from the Julia implementation in [StreamSampling.jl](https://github.com/JuliaDynamics/StreamSampling.jl).
+Single-pass stream and reservoir sampling for Python. It is a port of
+[StreamSampling.jl](https://github.com/JuliaDynamics/StreamSampling.jl) (v0.7.0):
+the same algorithms and API, implemented in C99 behind the CPython C API. It runs
+as fast as the Julia package and does not need Julia.
 
-## Algorithm Overview
+```
+pip install streamsampling        # needs numpy >= 2.0
+```
 
-The WRSWR-SKIP algorithm implements weighted random reservoir sampling with replacement for single element sampling from a stream. This is particularly useful when:
+Use it to draw a sample, uniform or weighted, with or without replacement, from
+data that you see only once: a stream, a generator, chunks read from a file too
+large for memory, or a numpy array too large to copy. Memory use is O(n) in the
+sample size, whatever the length of the stream.
 
-- You need to sample from a stream of weighted data where elements arrive one at a time
-- You don't know the total number of elements in advance
-- Each element has an associated weight that affects its probability of being selected
-- You want constant memory usage regardless of stream size
-
-The algorithm is adapted from ["Weighted Reservoir Sampling with Replacement from Multiple Data Streams, A. Meligrana, 2024"](https://arxiv.org/html/2403.20256v3).
-
-### Key Features
-
-- **Streaming**: Processes elements one at a time without storing the entire dataset
-- **Weighted**: Each element can have a different probability weight
-- **Constant Memory**: O(1) memory usage regardless of stream size
-- **Single Pass**: Only requires one pass through the data
-- **Mathematically Sound**: Provides correct(ish) probability distributions
-
-## Algorithm Details
-
-The core algorithm maintains:
-- `seen_k`: Number of elements processed
-- `total_w`: Cumulative sum of all weights
-- `skip_w`: Weight threshold for next update
-- `current_value`: Currently stored sample
-
-For each new element `(element, weight)`:
-1. Increment `seen_k` and add `weight` to `total_w`
-2. If `skip_w <= total_w`:
-   - Update `skip_w = total_w / random()`
-   - Store `element` as the new sample
-
-This creates the correct weighted probability distribution where element selection probability is proportional to its weight.
-
-## Installation and Usage
-
-### Requirements
+## Quick start
 
 ```python
 import numpy as np
-from typing import Any, Optional, Union
-from dataclasses import dataclass
-from collections import Counter  # For examples only
+import streamsampling as ss
+
+# one call over an iterable
+ss.itsample(range(10**15), 5)                        # 5 elements without replacement
+ss.itsample(iter(data), 100, weights=lambda x: x.w)  # weighted (AlgAExpJ)
+ss.itsample(arr, 100, method="RSWRSKIP")             # with replacement
+ss.itsample(gen, 100, ordered=True)                  # keep stream order
+
+# a reservoir that you feed chunk by chunk
+rs = ss.ReservoirSampler(100_000, ss.AlgWRSWRSKIP, rng=42)
+for block in blocks:                       # e.g. h5py reads of an event list
+    rs.fit(block[:, 4:6], block[:, 0])     # rows as elements, column 0 as weights
+sample = rs.value()                        # (100000, 2) float64 array
+rs.nobs, rs.total_weight
 ```
 
-### Basic Usage
+`ndarray` chunks are read in place (any row stride), with the GIL released for
+large batches. Rows of 2-D arrays, structured dtypes and arbitrary Python
+objects (`dtype=object`) are all valid elements.
 
-```python
-from weighted_sampling_single_python import weighted_sample_single, stream_weighted_sample_single
+## API
 
-# Example 1: One-shot sampling
-elements = ['apple', 'banana', 'cherry', 'date']
-weights = [0.1, 0.3, 0.4, 0.2]  # Cherry is most likely
-sample = weighted_sample_single(elements, weights)
-print(f"Selected: {sample}")
+| Python | StreamSampling.jl |
+|---|---|
+| `ReservoirSampler(n=None, method=None, *, dtype=None, ordered=False, rng=None)` | `ReservoirSampler{T}([rng], [n], [method]; ordered)` |
+| `rs.fit(values, weights=None)` (batch) / `rs.fit_one(x, w=None)` | `fit!(rs, x, [w])` |
+| `rs.value()`, `rs.ordvalue()` | `value`, `ordvalue` |
+| `rs.nobs`, `rs.total_weight`, `rs.empty()` | `nobs`, `empty!` |
+| `rs.merge(*others)` / `ReservoirSampler.merged(*samplers)` | `merge!` / `merge` |
+| `StreamSampler(iterable, n, N=None, method=AlgD, *, rng=None)` | `StreamSampler{T}([rng], iter, n, [N], [method])` |
+| `itsample(it, n=None, *, weights=None, method=None, ordered=False, dtype=None, rng=None)` | `itsample([rng], iter, [wfunc], [n], [method]; ordered)` |
+| `itsample_parallel(iters, n, *, weights=None, rngs=None, max_workers=None)` | `itsample(rngs, iters, [wfuncs], n)` |
 
-# Example 2: Using a weight function
-numbers = range(1, 11)
-def weight_func(x):
-    return 1.0 / x  # Smaller numbers get higher weights
+`n=None` gives a single-element sampler, whose `value()` is the element itself
+(`None` while it is empty). A method can be given as a class (`ss.AlgL`), an
+instance, or a name (`"L"`). `rng` accepts anything that
+`numpy.random.default_rng` accepts. All draws come from that generator's
+bit generator under its lock, so a seed makes the result reproducible.
 
-sample = weighted_sample_single(numbers, weight_func)
-print(f"Selected: {sample}")
+### Algorithms
 
-# Example 3: Streaming/online processing
-sampler = stream_weighted_sample_single()
-for element, weight in data_stream:
-    sampler.fit(element, weight)
-    current_sample = sampler.value()
-    print(f"Current sample: {current_sample}")
+| | without replacement | with replacement |
+|---|---|---|
+| unweighted, stream of unknown length | `AlgR`, `AlgL` (default) | `AlgRSWRSKIP` (default for one element) |
+| weighted, stream of unknown length | `AlgARes`, `AlgAExpJ` (default) | `AlgWRSWRSKIP` (default for one element) |
+| unweighted, known length `N` | `AlgD` | `AlgORDSWR` |
+
+`itsample` dispatches as the Julia package does. An unweighted input whose
+length is known (ndarray, list, range, dict, ...) is sampled sequentially with
+`AlgD` or `AlgORDSWR`, touching only the sampled positions. Iterators and
+weighted input use a reservoir.
+
+Only the with-replacement reservoirs (`AlgRSWRSKIP`, `AlgWRSWRSKIP`) can be
+merged.
+
+### Notes
+
+- `value()` returns the sample as a multiset; the order of the slots is not
+  random (for example, slot 0 holds the most recent replacement). `itsample`
+  shuffles the result unless `ordered=True` is given. `ordvalue()` returns the
+  sample in stream order (this needs `ordered=True` on the sampler).
+- Merging differs from StreamSampling.jl v0.7.0 in two places, and both changes
+  make the result exact. A merged sampler draws a fresh skip, so fitting after a
+  merge stays unbiased. Samplers merged before `n` elements were seen are refit
+  from their raw elements. See `upstream/StreamSampling.jl-merge-issue.md`.
+- The C core assumes the GIL. Free-threaded (`3.13t`) builds are not supported
+  yet.
+
+## Performance
+
+`bench/bench_vs_julia.py` runs StreamSampling.jl's own stream benchmark
+(`benchmark/benchmark_comparison_stream.jl`): a stream of 10^8 integers,
+weight(x) = x. Julia streams an `Iterators.filter` (of unknown length, so it
+uses a reservoir). Python feeds the same values as a numpy array through a
+`ReservoirSampler`. Times are the median wall time of `itsample` in ms, on an
+Apple M3 Pro, single thread, Julia 1.13 / numpy PCG64.
+
+| algorithm | n = 10^4 | 10^5 | 10^6 | 10^7 |
+|---|---|---|---|---|
+| AlgL: Python / Julia | 4.6 / 85.6 | 28.7 / 106.7 | 142 / 265 | 717 / 1152 |
+| AlgRSWRSKIP | 7.3 / 58.5 | 40.4 / 82.3 | 238 / 248 | 1282 / 1164 |
+| AlgAExpJ | 83.4 / 85.7 | 228 / 231 | 1512 / 1575 | 11533 / 11710 |
+| AlgWRSWRSKIP | 67.5 / 73.4 | 137 / 119 | 486 / 448 | 2384 / 2116 |
+
+For the unweighted algorithms Python is faster at small n, because a numpy
+batch lets the skip algorithms jump over elements without touching them. For
+the weighted algorithms, which must read every weight, the two are within
+0.92–1.15× of each other.
+
+On a known-length array, `itsample` uses AlgD / AlgORDSWR and reads only the
+sampled positions: 0.4 / 0.2 ms for n = 10^4 and 40 / 18 ms for n = 10^6 out of
+10^8.
+
+Python objects cost what Python iteration costs. `itsample` over
+`iter(range(10**7))` takes about 12 ns per element (31 ns with a weight
+function), and `fit_one` about 200 ns per call. Feed numpy chunks to `fit`
+where you can.
+
+Reading and sampling a 1.8 GB McStas event file (`bench/bench_mcstas.py`,
+3.8·10^7 weighted rows, n = 10^5) takes 0.42 s from process start, against
+4.9 s for StreamSampling.jl (including Julia start-up and compilation) and
+9.0 s for McStasToX.
+
+## Development
+
+```
+python -m venv .venv && .venv/bin/pip install -e ".[test]"
+.venv/bin/python -m pytest                       # statistical tests (chi-square, KS)
+STREAMSAMPLING_ASAN=1 python setup.py build_ext --inplace --force   # AddressSanitizer build
+python bench/bench_vs_julia.py --julia-project PATH   # Julia env with StreamSampling + BenchmarkTools
 ```
 
-### Advanced Examples
+On macOS, run the ASan build with the real interpreter binary
+(`Python.app/Contents/MacOS/Python`, not a venv launcher, which drops `DYLD_*`
+variables) and `DYLD_INSERT_LIBRARIES=$(clang -print-file-name=libclang_rt.asan_osx_dynamic.dylib)`.
+CI runs the ASan build on Linux.
 
-See `examples_weighted_sampling.py` for comprehensive examples including:
-- NumPy array handling
-- Large-scale data processing
-- Comparison with NumPy's `choice()` function
-- Practical applications (log sampling, feature selection, customer sampling)
-
-## API Reference
-
-### Classes
-
-#### `WeightedReservoirSamplerSingle`
-
-The main sampler class for streaming scenarios.
-
-**Constructor:**
-```python
-WeightedReservoirSamplerSingle(rng: Optional[np.random.Generator] = None)
-```
-
-**Methods:**
-- `fit(element, weight)`: Add a weighted element to the stream
-- `value()`: Get the current sample (or None if no elements processed)
-- `empty()`: Reset the sampler to initial state
-- `nobs()`: Get the number of elements processed
-
-### Functions
-
-#### `weighted_sample_single()`
-
-One-shot sampling from a collection of weighted elements.
-
-```python
-weighted_sample_single(
-    elements: Union[list, np.ndarray], 
-    weights: Union[list, np.ndarray, callable], 
-    rng: Optional[np.random.Generator] = None
-) -> Any
-```
-
-**Parameters:**
-- `elements`: Collection of elements to sample from
-- `weights`: Either weights array (same length as elements) or weight function
-- `rng`: Random number generator (optional)
-
-#### `stream_weighted_sample_single()`
-
-Create a streaming sampler instance.
-
-```python
-stream_weighted_sample_single(
-    rng: Optional[np.random.Generator] = None
-) -> WeightedReservoirSamplerSingle
-```
-
-## Comparison with Original Julia Implementation
-
-| Aspect | Julia (Original) | Python (This Implementation) |
-|--------|------------------|-------------------------------|
-| **Core Algorithm** | ✓ Identical | ✓ Identical |
-| **Memory Usage** | O(1) | O(1) |
-| **Time Complexity** | O(1) per element | O(1) per element |
-| **Type System** | Generic types | Any type with type hints |
-| **RNG** | AbstractRNG | numpy.random.Generator |
-| **Mutability** | Hybrid struct variants | Single class with mutable state |
-| **Interface** | OnlineStatsBase | Simple fit/value methods |
-
-### Key Differences
-
-1. **Type System**: Julia's generic type system vs Python's dynamic typing with hints
-2. **Memory Management**: Julia's hybrid structs vs Python's standard classes
-3. **RNG**: Julia's AbstractRNG vs NumPy's Generator
-4. **Interface**: Julia's OnlineStatsBase protocol vs simple method names
-
-
-## Testing
-
-Run the test suite:
-
-```bash
-python weighted_sampling_single_python.py
-```
-
-Run comprehensive examples:
-
-```bash
-python examples_weighted_sampling.py
-```
-
-The tests verify:
-- Correct probability distributions
-- Streaming interface functionality
-- Edge cases and error handling
-- Performance characteristics
-
-## References
-
-1. **"Weighted Reservoir Sampling with Replacement from Multiple Data Streams"** - A. Meligrana, 2024
-2. **StreamSampling.jl** - Original Julia implementation: https://github.com/JuliaDynamics/StreamSampling.jl
-3. **"Random Sampling with a Reservoir"** - J. S. Vitter, 1985 (foundational reservoir sampling)
+The statistical tests port StreamSampling.jl's test suite. Each chi-square test
+is retried with three independent seeds and fails only if all three reject.
 
 ## License
 
-This implementation follows the same principles as the original StreamSampling.jl package. Please refer to the original repository for licensing information.
-
-## Contributing
-
-Feel free to submit issues, feature requests, or pull requests. When contributing:
-
-1. Maintain algorithmic correctness with the original Julia implementation
-2. Add appropriate tests for new features
-3. Follow Python coding standards (PEP 8)
-4. Update documentation as needed
+MIT, like StreamSampling.jl (Copyright (c) Adriano Meligrana). See `LICENSE`.

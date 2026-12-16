@@ -1,0 +1,6 @@
+include LICENSE README.md
+recursive-include src/streamsampling *.c *.h
+recursive-include tests *.py
+prune testdata
+prune bench
+prune upstream
