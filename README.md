@@ -138,6 +138,52 @@ CI runs the ASan build on Linux.
 The statistical tests port StreamSampling.jl's test suite. Each chi-square test
 is retried with three independent seeds and fails only if all three reject.
 
+## References
+
+- A. Meligrana and A. Fazzone, "Weighted Reservoir Sampling with Replacement
+  from Data Streams", in *Proceedings of the ACM Web Conference 2026* (WWW '26),
+  pp. 8789–8792, ACM, 2026.
+  [doi:10.1145/3774904.3792966](https://doi.org/10.1145/3774904.3792966).
+  This paper describes the `AlgWRSWRSKIP` algorithm.
+- M. Bertelsen, P. K. Willendrup, S. Yoo, A. Meligrana, D. McDonagh,
+  J. Bergmann, E. Oksanen and A. D. Finke, "Simulating neutron protein
+  crystallography experiments: applications to the development of the NMX
+  instrument at ESS", *Acta Cryst. D* **82**(7), 751–760 (2026).
+  [doi:10.1107/S205979832600584X](https://doi.org/10.1107/S205979832600584X).
+  This paper applies weighted reservoir sampling to McStas event data.
+
+```bibtex
+@inproceedings{meligrana_weighted_2026,
+    address = {New York, NY, USA},
+    series = {{WWW} '26},
+    title = {Weighted {Reservoir} {Sampling} with {Replacement} from {Data} {Streams}},
+    isbn = {979-8-4007-2307-0},
+    url = {https://dl.acm.org/doi/10.1145/3774904.3792966},
+    doi = {10.1145/3774904.3792966},
+    booktitle = {Proceedings of the {ACM} {Web} {Conference} 2026},
+    publisher = {Association for Computing Machinery},
+    author = {Meligrana, Adriano and Fazzone, Adriano},
+    month = apr,
+    year = {2026},
+    pages = {8789--8792},
+}
+
+@article{bertelsen_simulating_2026,
+    title = {Simulating neutron protein crystallography experiments: applications to the development of the {NMX} instrument at {ESS}},
+    volume = {82},
+    issn = {2059-7983},
+    url = {https://journals.iucr.org/d/issues/2026/07/00/he5696/},
+    doi = {10.1107/S205979832600584X},
+    number = {7},
+    journal = {Acta Crystallographica Section D: Structural Biology},
+    publisher = {International Union of Crystallography},
+    author = {Bertelsen, M. and Willendrup, P. K. and Yoo, S. and Meligrana, A. and McDonagh, D. and Bergmann, J. and Oksanen, E. and Finke, A. D.},
+    month = jul,
+    year = {2026},
+    pages = {751--760},
+}
+```
+
 ## License
 
 MIT, like StreamSampling.jl (Copyright (c) Adriano Meligrana). See `LICENSE`.
