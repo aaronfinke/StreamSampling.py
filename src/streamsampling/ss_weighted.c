@@ -165,13 +165,13 @@ void ss_multi_ares_fit(ss_sampler *s, const ss_batch *b)
 static void aexpj_recompute_skip(ss_sampler *s)
 {
     s->min_priority = s->hkey[0];
-    s->state = -ss_randexp(s->rng.bg) / log(s->min_priority);
+    s->state = -ss_randexp(s->rng.bg) / s->min_priority;
 }
 
 /*
- * SampleMultiAlgAExpJ: priorities exp(-Exp/w); after the fill, `state` is the
- * weight to skip. state -= w per element; at state <= 0 the element replaces
- * the root with priority drawn from (min^w, 1)^(1/w) (compute_skip_priority).
+ * SampleMultiAlgAExpJ: log-priorities -Exp/w; after the fill, `state` is the
+ * weight to skip. state -= w per element; at state <= 0 the element takes the root
+ * with log-priority log(U)/w, U ~ Uniform(min_priority^w, 1) (compute_skip_priority).
  * The batch loop is a tight subtraction scan.
  */
 void ss_multi_aexpj_fit(ss_sampler *s, const ss_batch *b)
@@ -184,7 +184,7 @@ void ss_multi_aexpj_fit(ss_sampler *s, const ss_batch *b)
         const double w = SS_W(b, i);
         tw += w;
         s->state -= w;
-        heap_fill_one(s, SS_EL(b, i), exp(-ss_randexp(bg) / w));
+        heap_fill_one(s, SS_EL(b, i), -ss_randexp(bg) / w);
         if (s->seen_k == n) aexpj_recompute_skip(s);
     }
     const npy_intp steady0 = i;
@@ -195,9 +195,9 @@ void ss_multi_aexpj_fit(ss_sampler *s, const ss_batch *b)
         tw += w;
         state -= w;
         if (state <= 0.0 && w > 0.0) {
-            const double t = exp(log(s->min_priority) * w);
+            const double t = exp(s->min_priority * w);
             const double r = ss_uniform_ab(bg, t, 1.0);
-            heap_take_root(s, SS_EL(b, i), base + (int64_t)(i - steady0) + 1, exp(log(r) / w));
+            heap_take_root(s, SS_EL(b, i), base + (int64_t)(i - steady0) + 1, log(r) / w);
             aexpj_recompute_skip(s);
             state = s->state;
         }
